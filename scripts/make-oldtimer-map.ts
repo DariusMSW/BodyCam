@@ -9,7 +9,26 @@ import * as Blockly from 'blockly';
 import { generateCode, installBlocks } from '../src/scripting/blocks.ts';
 
 type B = Record<string, unknown>;
-const VARS = ['motor', 'licht', 'tuerL', 'tuerR', 'fenster', 'haube', 'koffer', 'fach', 'tempo', 'ziel', 'lenk', 'lenkZiel'];
+const VARS = [
+  'motor',
+  'licht',
+  'tuerL',
+  'tuerR',
+  'fenster',
+  'fensterR',
+  'haube',
+  'koffer',
+  'fach',
+  'tempo',
+  'ziel',
+  'lenk',
+  'lenkZiel',
+  'handbremse',
+  'wischer',
+  'wPhase',
+  'wWinkel',
+  'bremst',
+];
 const vid = (name: string) => `v_${name}`;
 
 const num = (v: number) => ({ shadow: { type: 'math_number', fields: { NUM: v } } });
@@ -26,6 +45,10 @@ const n = (v: number): B => ({ type: 'math_number', fields: { NUM: v } });
 const arith = (op: 'ADD' | 'MINUS' | 'MULTIPLY' | 'DIVIDE', a: B, b: B): B => ({ type: 'math_arithmetic', fields: { OP: op }, inputs: { A: val(a), B: val(b) } });
 const mul = (a: B, b: B) => arith('MULTIPLY', a, b);
 const eq = (name: string, v: number): B => ({ type: 'logic_compare', fields: { OP: 'EQ' }, inputs: { A: val(get(name)), B: val(n(v)) } });
+const cmp = (op: 'GT' | 'LT', a: B, b: B): B => ({ type: 'logic_compare', fields: { OP: op }, inputs: { A: val(a), B: val(b) } });
+const and = (a: B, b: B): B => ({ type: 'logic_operation', fields: { OP: 'AND' }, inputs: { A: val(a), B: val(b) } });
+/** Winkelfunktion in Grad (Blockly rechnet math_trig in Grad) */
+const trig = (op: 'SIN' | 'COS', a: B): B => ({ type: 'math_trig', fields: { OP: op }, inputs: { NUM: val(a) } });
 const ifThen = (cond: B, then: B, otherwise?: B): B => ({
   type: 'controls_if',
   ...(otherwise ? { extraState: { hasElse: true } } : {}),
@@ -56,26 +79,59 @@ const flap = (part: string, hint: string, state: string, axis: string, deg: numb
 /** weiches Nachführen: name = name + (ziel − name) × dt × rate */
 const follow = (name: string, target: B, rate: number): B => set(name, arith('ADD', get(name), mul(mul(arith('MINUS', target, get(name)), dt()), n(rate))));
 
+/** Fenster kurbeln (Benutzen wechselt zwischen offen und zu) */
+const windowCrank = (part: string, state: string): B =>
+  seq(
+    whenPart(part, 'Fenster'),
+    ifThen(
+      eq(state, 0),
+      seq(set(state, 1), sound('squeak', 40), { type: 'bc_part_move', fields: { PART: part }, inputs: { S: num(1.4), X: num(0), Y: num(-0.42), Z: num(0) } }),
+      seq(set(state, 0), sound('squeak', 40), { type: 'bc_part_move', fields: { PART: part }, inputs: { S: num(1.4), X: num(0), Y: num(0), Z: num(0) } }),
+    ),
+  );
+
+/**
+ * Scheibenwischer: Drehung um die Fahrzeug-Längsachse (z) um wWinkel. Die Scheibe ist ~39° geneigt, deshalb kippt der
+ * Wischer zusätzlich um x, damit die Spitze auf dem Glas bleibt: φ = ±0,094·θ + 36,8·(1 − cos θ)
+ * (aus der Scheiben-Geometrie gefittet, Abweichung < 1 cm bis ±60°; links/rechts gespiegelt).
+ */
+const wiper = (part: string, side: 1 | -1): B[] => [
+  angle(part, 'z', get('wWinkel')),
+  angle(part, 'x', arith('ADD', mul(get('wWinkel'), n(0.0937 * side)), mul(n(36.84), arith('MINUS', n(1), trig('COS', get('wWinkel')))))),
+];
+
+/** Rücklichter: Bremse > Licht > aus */
+const taillights = (v: number): B[] => [glow('Taillight_L_Lens', '#ff2010', v), glow('Taillight_R_Lens', '#ff2010', v)];
+
 const tops: B[] = [
   seq(
     { type: 'bc_when_start' },
     ...VARS.map((v) => set(v, 0)),
-    { type: 'bc_show_text', inputs: { TEXT: txt('Oldtimer — E: Türen, Fenster, Haube, Kofferraum · M: Motor · L: Licht · H: Hupe · Pfeiltasten: fahren'), S: num(8) } },
+    {
+      type: 'bc_show_text',
+      inputs: {
+        TEXT: txt('Oldtimer — E: Türen, Fenster, Haube, Kofferraum, Handbremse · M: Motor · L: Licht · G: Hupe · J: Scheibenwischer · B: Handbremse · Pfeiltasten: fahren'),
+        S: num(10),
+      },
+    },
   ),
   flap('Door_L', 'Fahrertür', 'tuerL', 'y', -65, 'door_open', 'door_close'),
   flap('Door_R', 'Beifahrertür', 'tuerR', 'y', 65, 'door_open', 'door_close'),
   flap('Hood', 'Motorhaube', 'haube', 'x', -50, 'squeak', 'thud', 1.2),
   flap('Trunk_Lid', 'Kofferraum', 'koffer', 'x', 65, 'squeak', 'thud', 1.1),
   flap('Glovebox_Door', 'Handschuhfach', 'fach', 'x', -70, 'click', 'click', 0.4),
-  // Fahrerfenster kurbeln
+  // Fenster kurbeln (Fahrer- und Beifahrerseite)
+  windowCrank('Door_L_Glass', 'fenster'),
+  windowCrank('Door_R_Glass', 'fensterR'),
+  // Handbremse: am Hebel oder mit B; angezogen rollt das Auto nicht
+  seq(whenPart('Handbrake', 'Handbremse'), send('handbremse')),
+  seq(whenKey('KeyB'), send('handbremse')),
   seq(
-    whenPart('Door_L_Glass', 'Fenster'),
-    ifThen(
-      eq('fenster', 0),
-      seq(set('fenster', 1), { type: 'bc_part_move', fields: { PART: 'Door_L_Glass' }, inputs: { S: num(1.4), X: num(0), Y: num(-0.42), Z: num(0) } }),
-      seq(set('fenster', 0), { type: 'bc_part_move', fields: { PART: 'Door_L_Glass' }, inputs: { S: num(1.4), X: num(0), Y: num(0), Z: num(0) } }),
-    ),
+    { type: 'bc_when_message', fields: { MSG: 'handbremse' } },
+    ifThen(eq('handbremse', 0), seq(set('handbremse', 1), sound('squeak', 70), turnTo('Handbrake', 'x', 22, 0.25)), seq(set('handbremse', 0), sound('click'), turnTo('Handbrake', 'x', 0, 0.2))),
   ),
+  // Scheibenwischer an/aus
+  seq(whenKey('KeyJ'), sound('click'), ifThen(eq('wischer', 0), set('wischer', 1), set('wischer', 0))),
   // Zündung: am Lenkrad oder mit M
   seq(whenPart('Steering_Wheel', 'Motor starten / abstellen'), send('zuendung')),
   seq(whenKey('KeyM'), send('zuendung')),
@@ -104,17 +160,35 @@ const tops: B[] = [
       seq(set('licht', 0), glow('Headlight_L_Lens', '#fff2c0', 0), glow('Headlight_R_Lens', '#fff2c0', 0), glow('Taillight_L_Lens', '#ff2010', 0), glow('Taillight_R_Lens', '#ff2010', 0)),
     ),
   ),
-  seq(whenKey('KeyH'), sound('horn')),
+  // Hupe auf G (H schaltet im Spiel den Debug-Text um)
+  seq(whenKey('KeyG'), sound('horn')),
   // Fahren: Pfeiltasten geben Ziel-Tempo und Lenkung vor, alles wird weich nachgeführt
   seq(
     { type: 'bc_when_tick' },
     set('ziel', 0),
     set('lenkZiel', 0),
-    ifThen(eq('motor', 1), seq(ifThen(key('ArrowUp'), set('ziel', 7)), ifThen(key('ArrowDown'), set('ziel', -3)))),
+    ifThen(and(eq('motor', 1), eq('handbremse', 0)), seq(ifThen(key('ArrowUp'), set('ziel', 7)), ifThen(key('ArrowDown'), set('ziel', -3)))),
     ifThen(key('ArrowLeft'), set('lenkZiel', 1)),
     ifThen(key('ArrowRight'), set('lenkZiel', -1)),
-    follow('tempo', get('ziel'), 1.2),
+    // Bremsen = Pfeil runter bei Vorwärtsfahrt; Handbremse bremst kräftig
+    set('bremst', 0),
+    ifThen(and(key('ArrowDown'), cmp('GT', get('tempo'), n(0.3))), set('bremst', 1)),
+    ifThen(eq('handbremse', 1), seq(set('bremst', 1), follow('tempo', n(0), 3)), ifThen(eq('bremst', 1), follow('tempo', get('ziel'), 2.2), follow('tempo', get('ziel'), 1.2))),
     follow('lenk', get('lenkZiel'), 4),
+    // Rücklichter: hell beim Bremsen, sonst Standlicht, wenn das Licht an ist
+    ifThen(eq('bremst', 1), seq(...taillights(10)), ifThen(eq('licht', 1), seq(...taillights(4)), seq(...taillights(0)))),
+    // Schalthebel: vorwärts/rückwärts
+    angle('Gear_Lever', 'x', mul(get('ziel'), n(-2.5))),
+    // Kardanwelle dreht ~3,5 × schneller als die Räder
+    spin('Driveshaft', 'z', mul(get('tempo'), n(-560))),
+    // Scheibenwischer: Pendeln ±45° (~1,8 s pro Hin und Her), ausgeschaltet zurück in die Ruhestellung
+    ifThen(
+      eq('wischer', 1),
+      seq(set('wPhase', arith('ADD', get('wPhase'), mul(dt(), n(200)))), set('wWinkel', mul(n(45), trig('SIN', get('wPhase'))))),
+      seq(set('wPhase', 0), follow('wWinkel', n(0), 6)),
+    ),
+    ...wiper('Wiper_L', 1),
+    ...wiper('Wiper_R', -1),
     // Das Auto schaut nach +Z, „vorwärts“ der Engine ist −Z → negatives Vorzeichen
     { type: 'bc_move_forward', inputs: { D: val(mul(mul(get('tempo'), dt()), n(-1))) } },
     { type: 'bc_rotate_by', inputs: { X: num(0), Y: val(mul(mul(mul(get('lenk'), get('tempo')), dt()), n(9))), Z: num(0) } },
